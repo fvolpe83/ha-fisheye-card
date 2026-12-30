@@ -26,6 +26,31 @@ entity_hd: camera.my_camera_clear   # optional
 hd_toggle: input_boolean.my_camera_hd   # optional
 mount: ceiling   # or wall
 ```
+### Full camera panel example
+
+A dashboard section for one camera: dewarped live view with an HD button, plus two tiles to turn push notifications and recording on or off.
+
+Replace `my_camera` with your own entity names. The notification and recording switches shown here follow the naming of the Reolink integration. For the HD button, first create a Toggle helper named `my_camera_hd`, or remove the `entity_hd` and `hd_toggle` lines if you don't need it.
+
+```yaml
+type: grid
+cards:
+  - type: heading
+    heading: Camera
+    icon: mdi:cctv
+  - type: custom:fisheye-card
+    entity: camera.my_camera_fluent
+    entity_hd: camera.my_camera_clear
+    hd_toggle: input_boolean.my_camera_hd
+    grid_options:
+      columns: full
+  - type: tile
+    entity: switch.my_camera_push_notifications
+    name: Notifications
+  - type: tile
+    entity: switch.my_camera_record
+    name: Recording
+```
 
 | Option | Default | Meaning |
 |---|---|---|
