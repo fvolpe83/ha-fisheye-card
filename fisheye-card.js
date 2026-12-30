@@ -1,4 +1,4 @@
-// fisheye-card 0.1.0 - dewarping for ceiling or wall mounted fisheye cameras. No external libraries. MIT license.
+// fisheye-card 0.2.0 - dewarping for ceiling or wall mounted fisheye cameras. No external libraries. MIT license.
 const VS = 'attribute vec2 p;varying vec2 v;void main(){v=vec2(p.x+1.,1.-p.y)*.5;gl_Position=vec4(p,0.,1.);}';
 const FS = `
 precision highp float;
@@ -61,8 +61,8 @@ const defaults = wall => ({
   single: wall ? { pan: 0, tilt: 0, zoom: 1.6 } : { pan: -Math.PI/2, tilt: 0.9, zoom: 1.6 },
 });
 const TEXT = {
-  en: { original: 'Original', error: 'Video unavailable: ', failed: 'connection failed' },
-  it: { original: 'Originale', error: 'Video non disponibile: ', failed: 'connessione fallita' },
+  en: { original: 'Original', error: 'Video unavailable: ', failed: 'connection failed', audio: 'Audio', connecting: 'Connecting…', webgl: 'WebGL not available' },
+  it: { original: 'Originale', error: 'Video non disponibile: ', failed: 'connessione fallita', audio: 'Audio', connecting: 'Connessione…', webgl: 'WebGL non disponibile' },
 };
 
 class FisheyeCard extends HTMLElement {
@@ -73,7 +73,12 @@ class FisheyeCard extends HTMLElement {
     this.config = config;
     this.key = 'fisheye-card:' + config.entity + (this.wall ? ':wall' : '');
     this.views = defaults(this.wall);
-    try { Object.assign(this.views, JSON.parse(localStorage.getItem(this.key)) || {}); } catch (e) {}
+    const ok = q => q && [q.pan, q.tilt, q.zoom].every(Number.isFinite);
+    try {
+      const d = JSON.parse(localStorage.getItem(this.key));
+      if (ok(d?.single)) this.views.single = d.single;
+      if (d?.quad?.length === 4 && d.quad.every(ok)) this.views.quad = d.quad;
+    } catch (e) {}
     this.mode = 4;
     this.build();
   }
@@ -87,19 +92,43 @@ class FisheyeCard extends HTMLElement {
     this.hdBtn.hidden = !t || !this.config.entity_hd;
     this.hdBtn.classList.toggle('on', hd);
     const wanted = hd ? this.config.entity_hd : this.config.entity;
-    if (wanted !== this.current && this.isConnected) this.start(wanted);
+    if (wanted !== this.current && this.isConnected) { this.retries = 0; this.start(wanted); }
   }
 
   getCardSize() { return 6; }
 
   connectedCallback() {
     if (this._hass) this.hass = this._hass;
-    const loop = () => { this.draw(); this.raf = requestAnimationFrame(loop); };
+    this.visible = true;
+    this.io = new IntersectionObserver(es => { this.visible = es[es.length - 1].isIntersecting; this.sig = ''; });
+    this.io.observe(this);
+    this.onAudio = e => { if (e.detail !== this) this.setAudio(false); };
+    window.addEventListener('fisheye-audio', this.onAudio);
+    const loop = () => {
+      this.raf = requestAnimationFrame(loop);
+      try { if (this.visible) this.draw(); } catch (e) { this.msg.textContent = 'WebGL: ' + e.message; }
+    };
     cancelAnimationFrame(this.raf);
-    loop();
+    this.raf = requestAnimationFrame(loop);
   }
 
-  disconnectedCallback() { cancelAnimationFrame(this.raf); this.stop(); }
+  disconnectedCallback() {
+    cancelAnimationFrame(this.raf);
+    this.io?.disconnect();
+    window.removeEventListener('fisheye-audio', this.onAudio);
+    this.setAudio(false);
+    this.stop();
+  }
+
+  setAudio(on) {
+    this.video.muted = !on;
+    if (on) {
+      this.video.play().catch(() => {});
+      window.dispatchEvent(new CustomEvent('fisheye-audio', { detail: this }));
+    }
+    this.audioBtn.textContent = on ? '🔊' : '🔇';
+    this.audioBtn.classList.toggle('on', on);
+  }
 
   build() {
     const root = this.shadowRoot || this.attachShadow({ mode: 'open' });
@@ -107,6 +136,9 @@ class FisheyeCard extends HTMLElement {
       ha-card{overflow:hidden;position:relative}
       canvas{display:block;width:100%;background:#000;touch-action:none;cursor:grab}
       video{position:absolute;width:1px;height:1px;opacity:0}
+      button:disabled{opacity:.4;cursor:default}
+      ha-card:fullscreen{display:flex;flex-direction:column;justify-content:center;background:var(--card-background-color)}
+      ha-card:fullscreen canvas{flex:1;min-height:0;object-fit:contain}
       .bar{display:flex;flex-wrap:wrap;gap:4px;padding:6px}
       button{font:inherit;padding:6px 10px;border:0;border-radius:8px;cursor:pointer;
         background:var(--secondary-background-color);color:var(--primary-text-color)}
@@ -116,15 +148,23 @@ class FisheyeCard extends HTMLElement {
     <div class="bar">
       <button data-m="4">4</button><button data-m="1">1</button><button data-m="2">${this.wall ? '180°' : '360°'}</button>
       <button data-m="3" ${this.wall ? 'hidden' : ''}>2×180°</button><button data-m="0">Originale</button>
-      <button id="hd">HD</button><button id="reset">Reset</button><button id="full">⛶</button>
+      <button id="hd">HD</button><button id="audio" disabled>🔇</button><button id="reset">Reset</button><button id="full">⛶</button>
     </div><div class="msg"></div></ha-card>`;
     const $ = s => root.querySelector(s);
     this.canvas = $('canvas'); this.video = $('video'); this.msg = $('.msg'); this.hdBtn = $('#hd');
+    this.video.muted = true; this.audioBtn = $('#audio');
+    this.audioBtn.onclick = () => this.setAudio(this.video.muted);
     root.querySelectorAll('[data-m]').forEach(b => b.onclick = () => this.setMode(+b.dataset.m));
     this.hdBtn.onclick = () => this._hass.callService('homeassistant', 'toggle', { entity_id: this.config.hd_toggle });
     $('#reset').onclick = () => { this.views = defaults(this.wall); this.save(); };
-    $('#full').onclick = () => (this.canvas.requestFullscreen || this.canvas.webkitRequestFullscreen)?.call(this.canvas);
+    $('#full').onclick = () => {
+      const card = $('ha-card');
+      if (document.fullscreenElement) document.exitFullscreen();
+      else (card.requestFullscreen || card.webkitRequestFullscreen)?.call(card);
+    };
     this.setMode(this.mode);
+    this.canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); this.ready = false; });
+    this.canvas.addEventListener('webglcontextrestored', () => this.initGL());
     this.initGL();
     this.gestures();
   }
@@ -138,13 +178,18 @@ class FisheyeCard extends HTMLElement {
 
   initGL() {
     const gl = this.gl = this.canvas.getContext('webgl');
+    this.ready = false;
+    const error = m => { this.glError = m; this.msg.textContent = m; };
+    if (!gl) return error(this.t?.webgl || 'WebGL not available');
     const prog = gl.createProgram();
     for (const [type, src] of [[gl.VERTEX_SHADER, VS], [gl.FRAGMENT_SHADER, FS]]) {
       const s = gl.createShader(type);
-      gl.shaderSource(s, src); gl.compileShader(s); gl.attachShader(prog, s);
+      gl.shaderSource(s, src); gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) return error('Shader: ' + gl.getShaderInfoLog(s));
+      gl.attachShader(prog, s);
     }
     gl.linkProgram(prog); gl.useProgram(prog);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) this.msg.textContent = 'WebGL error';
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return error('WebGL: ' + gl.getProgramInfoLog(prog));
     gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
     const p = gl.getAttribLocation(prog, 'p');
@@ -155,6 +200,7 @@ class FisheyeCard extends HTMLElement {
       gl.texParameteri(gl.TEXTURE_2D, gl['TEXTURE_' + k], gl[val]);
     this.loc = {};
     for (const n of ['center','radius','halfFov','wall','aspect','ia','mode','q0','q1','q2','q3']) this.loc[n] = gl.getUniformLocation(prog, n);
+    this.ready = true; this.sig = '';
   }
 
   draw() {
@@ -164,7 +210,11 @@ class FisheyeCard extends HTMLElement {
     const width = Math.min(1920, Math.round(this.canvas.clientWidth * devicePixelRatio)) || 640;
     const height = Math.round(width / aspect);
     if (this.canvas.width !== width || this.canvas.height !== height) { this.canvas.width = width; this.canvas.height = height; }
-    if (!W || v.readyState < 2) return;
+    if (!this.ready || !W || v.readyState < 2) return;
+    // redraw only on a new frame or a view change; fall back to every tick if frame callbacks are silent
+    const sig = [this.mode, width, height, JSON.stringify(this.views)].join();
+    if (sig === this.sig && !this.newFrame && performance.now() - (this.lastFrame || 0) < 1000) return;
+    this.sig = sig; this.newFrame = false;
     gl.viewport(0, 0, width, height);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, v);
     const c = this.config;
@@ -183,18 +233,37 @@ class FisheyeCard extends HTMLElement {
 
   stop() {
     this.session = (this.session || 0) + 1;
+    clearTimeout(this.timer); this.timer = null;
     this.unsub?.then(u => u()).catch(() => {});
     this.pc?.close();
     this.unsub = this.pc = this.current = null;
     if (this.video) this.video.srcObject = null;
+    if (this.audioBtn) this.audioBtn.disabled = true;
+  }
+
+  retry(entity_id, delay) {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.start(entity_id), delay);
   }
 
   async start(entity_id) {
     this.stop();
-    this.current = entity_id;
+    this.current = entity_id;   // requested source: hass updates must not restart it
     const mine = this.session, hass = this._hass;
-    this.msg.textContent = '';
-    const fail = m => { if (mine === this.session) this.msg.textContent = this.t.error + m; };
+    this.msg.textContent = this.glError || this.t.connecting;
+    const backoff = () => [2000, 5000, 10000, 30000][Math.min(this.retries++, 3)];
+    const fail = m => {
+      if (mine !== this.session) return;
+      this.msg.textContent = this.t.error + m;
+      this.retry(entity_id, backoff());
+    };
+    this.timer = setTimeout(() => fail(this.t.failed), 15000);
+    const watch = () => {
+      if (mine !== this.session) return;
+      this.newFrame = true; this.lastFrame = performance.now();
+      this.video.requestVideoFrameCallback(watch);
+    };
+    if (this.video.requestVideoFrameCallback) this.video.requestVideoFrameCallback(watch);
     try {
       const cfg = await hass.callWS({ type: 'camera/webrtc/get_client_config', entity_id });
       if (mine !== this.session) return;
@@ -202,12 +271,21 @@ class FisheyeCard extends HTMLElement {
       if (cfg.dataChannel) pc.createDataChannel(cfg.dataChannel);
       pc.addTransceiver('audio', { direction: 'recvonly' });
       pc.addTransceiver('video', { direction: 'recvonly' });
+      // one stream and one element: this is what lets the browser keep audio and video in sync
+      const tracks = [];
       pc.ontrack = e => {
-        if (e.track.kind !== 'video') return;
-        this.video.srcObject = new MediaStream([e.track]);
+        tracks.push(e.track);
+        this.video.srcObject = new MediaStream(tracks);
         this.video.play().catch(() => {});
+        if (e.track.kind === 'audio') this.audioBtn.disabled = false;
       };
-      pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed') fail(this.t.failed); };
+      pc.onconnectionstatechange = () => {
+        if (mine !== this.session) return;
+        const st = pc.connectionState;
+        if (st === 'connected') { clearTimeout(this.timer); this.retries = 0; this.msg.textContent = this.glError || ''; }
+        else if (st === 'disconnected') this.retry(entity_id, 5000);
+        else if (st === 'failed') fail(this.t.failed);
+      };
       let sid; const pending = [];
       const send = cand => hass.callWS({ type: 'camera/webrtc/candidate', entity_id, session_id: sid, candidate: cand }).catch(() => {});
       pc.onicecandidate = e => { if (e.candidate) sid ? send(e.candidate.toJSON()) : pending.push(e.candidate.toJSON()); };
@@ -241,7 +319,7 @@ class FisheyeCard extends HTMLElement {
     cv.onpointermove = e => {
       const cur = pts.get(e.pointerId); if (!cur) return;
       const old = cur.e, t = cur.t;
-      const other = [...pts.values()].map(o => o.e).find(o => o.pointerId !== e.pointerId);
+      const other = [...pts.values()].filter(o => o.t === t).map(o => o.e).find(o => o.pointerId !== e.pointerId);
       cur.e = e;
       if (other) {
         const dist = a => Math.hypot(a.clientX - other.clientX, a.clientY - other.clientY);
