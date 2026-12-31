@@ -36,6 +36,32 @@ mount: ceiling   # or wall
 | `radius` | 0.478 | Circle radius, fraction of frame height |
 | `fov` | 180 | Lens angle in degrees |
 
+### Full camera panel example
+
+A dashboard section for one camera: dewarped live view with HD and audio buttons, plus two tiles to turn push notifications and recording on or off.
+
+Replace `my_camera` with your own entity names. The two switches follow the naming of the Reolink integration. For the HD button, first create a Toggle helper named `my_camera_hd`, or remove the `entity_hd` and `hd_toggle` lines.
+
+```yaml
+type: grid
+cards:
+  - type: heading
+    heading: Camera
+    icon: mdi:cctv
+  - type: custom:fisheye-card
+    entity: camera.my_camera_fluent
+    entity_hd: camera.my_camera_clear
+    hd_toggle: input_boolean.my_camera_hd
+    grid_options:
+      columns: full
+  - type: tile
+    entity: switch.my_camera_push_notifications
+    name: Notifications
+  - type: tile
+    entity: switch.my_camera_record
+    name: Recording
+```
+
 WebRTC uses the ICE servers configured in Home Assistant, which may include an external STUN server.
 
 Developed with the help of an AI assistant. MIT license.
