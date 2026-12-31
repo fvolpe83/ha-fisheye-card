@@ -1,4 +1,4 @@
-// fisheye-card 0.2.0 - dewarping for ceiling or wall mounted fisheye cameras. No external libraries. MIT license.
+// fisheye-card 0.3.0 - dewarping for ceiling or wall mounted fisheye cameras. No external libraries. MIT license.
 const VS = 'attribute vec2 p;varying vec2 v;void main(){v=vec2(p.x+1.,1.-p.y)*.5;gl_Position=vec4(p,0.,1.);}';
 const FS = `
 precision highp float;
@@ -53,6 +53,8 @@ void main(){
   }
 }`;
 
+// a copy of this file named *-dev.js registers a second card, so it can live next to the released one
+const TAG = import.meta.url.includes('-dev') ? 'fisheye-card-dev' : 'fisheye-card';
 const rad = d => d * Math.PI / 180;
 const defaults = wall => ({
   quad: [0, 1, 2, 3].map(i => wall
@@ -85,6 +87,7 @@ class FisheyeCard extends HTMLElement {
 
   set hass(hass) {
     this._hass = hass;
+    if (this.recording) return;
     this.t = TEXT[hass.language?.startsWith('it') ? 'it' : 'en'];
     this.shadowRoot.querySelector('[data-m="0"]').textContent = this.t.original;
     const t = this.config.hd_toggle;
@@ -117,17 +120,93 @@ class FisheyeCard extends HTMLElement {
     this.io?.disconnect();
     window.removeEventListener('fisheye-audio', this.onAudio);
     this.setAudio(false);
+    this.closeRecordings();
     this.stop();
   }
 
   setAudio(on) {
-    this.video.muted = !on;
+    const v = this.media();
+    if (this.player) this.player.muted = !on;
+    if (v) v.muted = !on;
     if (on) {
-      this.video.play().catch(() => {});
+      v?.play().catch(() => {});
       window.dispatchEvent(new CustomEvent('fisheye-audio', { detail: this }));
     }
     this.audioBtn.textContent = on ? '🔊' : '🔇';
     this.audioBtn.classList.toggle('on', on);
+  }
+
+  media() { return this.recording ? this.player?.shadowRoot?.querySelector('video') : this.video; }
+
+  async browse(id) {
+    return (await this._hass.callWS({ type: 'media_source/browse_media', media_content_id: id })).children || [];
+  }
+
+  fill(select, items) {
+    select.items = items;
+    select.replaceChildren(...items.map((c, i) => new Option(c.title, i)));
+  }
+
+  async openRecordings() {
+    const norm = t => t.toLowerCase().replace(/[\s_]/g, '');
+    const name = norm(this.config.recordings ||
+      this.config.entity.split('.')[1].replace(/_(fluent|clear|sub|main)$/, ''));
+    const cam = (await this.browse('media-source://reolink')).find(c => norm(c.title) === name);
+    if (!cam) throw new Error('Reolink: "' + name + '" not found (option "recordings")');
+    this.setAudio(false);
+    this.stop();
+    this.recording = true;
+    this.panel.hidden = false;
+    this.fill(this.res, await this.browse(cam.media_content_id));
+    await this.loadDays();
+  }
+
+  async loadDays() {
+    this.fill(this.day, (await this.browse(this.res.items[this.res.value].media_content_id)).reverse());
+    await this.loadClips();
+  }
+
+  async loadClips() {
+    const day = this.day.items[this.day.value];
+    const clips = day ? (await this.browse(day.media_content_id)).reverse() : [];
+    this.fill(this.clip, clips);
+    this.clip.selectedIndex = -1;   // resolve only when the user picks a clip
+  }
+
+  async playClip() {
+    const item = this.clip.items[this.clip.value];
+    this.removePlayer();
+    this.msg.textContent = this.t.connecting;
+    if (!customElements.get('ha-hls-player')) {
+      // loading a built-in camera card makes the frontend load its HLS player
+      (await window.loadCardHelpers()).createCardElement({ type: 'picture-entity', entity: this.config.entity, camera_view: 'live' });
+      await Promise.race([customElements.whenDefined('ha-hls-player'),
+        new Promise((_, no) => setTimeout(() => no(new Error('ha-hls-player not available')), 10000))]);
+    }
+    const r = await this._hass.callWS({ type: 'media_source/resolve_media', media_content_id: item.media_content_id });
+    if (!this.recording) return;
+    this.removePlayer();
+    const p = this.player = document.createElement('ha-hls-player');
+    Object.assign(p, { hass: this._hass, url: r.url, autoPlay: true, muted: true, playsInline: true, controls: false });
+    this.shadowRoot.querySelector('ha-card').append(p);
+    this.audioBtn.disabled = false;
+    this.audioBtn.textContent = '🔇';
+    this.audioBtn.classList.remove('on');
+    setTimeout(() => {
+      if (this.player === p && !this.media()?.videoWidth) this.msg.textContent = this.t.error + this.t.failed;
+    }, 30000);
+  }
+
+  removePlayer() { this.player?.remove(); this.player = null; }
+
+  closeRecordings() {
+    if (!this.recording) return;
+    this.setAudio(false);
+    this.removePlayer();
+    this.recording = false;
+    this.panel.hidden = true;
+    this.audioBtn.disabled = true;
+    this.msg.textContent = '';
   }
 
   build() {
@@ -135,6 +214,9 @@ class FisheyeCard extends HTMLElement {
     root.innerHTML = `<style>
       ha-card{overflow:hidden;position:relative}
       canvas{display:block;width:100%;background:#000;touch-action:none;cursor:grab}
+      ha-hls-player{position:absolute;width:1px;height:1px;opacity:0;overflow:hidden}
+      select{font:inherit;border-radius:8px}
+      .bar[hidden]{display:none}
       video{position:absolute;width:1px;height:1px;opacity:0}
       button:disabled{opacity:.4;cursor:default}
       ha-card:fullscreen{display:flex;flex-direction:column;justify-content:center;background:var(--card-background-color)}
@@ -148,12 +230,23 @@ class FisheyeCard extends HTMLElement {
     <div class="bar">
       <button data-m="4">4</button><button data-m="1">1</button><button data-m="2">${this.wall ? '180°' : '360°'}</button>
       <button data-m="3" ${this.wall ? 'hidden' : ''}>2×180°</button><button data-m="0">Originale</button>
-      <button id="hd">HD</button><button id="audio" disabled>🔇</button><button id="reset">Reset</button><button id="full">⛶</button>
-    </div><div class="msg"></div></ha-card>`;
+      <button id="hd">HD</button><button id="audio" disabled>🔇</button><button id="pause">⏸</button><button id="rec">📼</button><button id="reset">Reset</button><button id="full">⛶</button>
+    </div><div class="bar" id="panel" hidden><select id="res"></select><select id="day"></select>
+      <select id="clip"></select><input id="seek" type="range" min="0" max="1000" value="0" style="flex:1"><button id="live">Live</button></div>
+    <div class="msg"></div></ha-card>`;
     const $ = s => root.querySelector(s);
     this.canvas = $('canvas'); this.video = $('video'); this.msg = $('.msg'); this.hdBtn = $('#hd');
     this.video.muted = true; this.audioBtn = $('#audio');
-    this.audioBtn.onclick = () => this.setAudio(this.video.muted);
+    this.audioBtn.onclick = () => this.setAudio(this.media()?.muted);
+    this.panel = $('#panel'); this.res = $('#res'); this.day = $('#day'); this.clip = $('#clip'); this.seek = $('#seek');
+    this.pauseBtn = $('#pause');
+    this.pauseBtn.onclick = () => { const v = this.media(); if (v) v.paused ? v.play().catch(() => {}) : v.pause(); };
+    $('#rec').onclick = () => this.openRecordings().catch(e => { this.msg.textContent = e.message || e.code; });
+    $('#live').onclick = () => { this.closeRecordings(); this.hass = this._hass; };
+    this.res.onchange = () => this.loadDays().catch(e => { this.msg.textContent = e.message; });
+    this.day.onchange = () => this.loadClips().catch(e => { this.msg.textContent = e.message; });
+    this.clip.onchange = () => this.playClip().catch(e => { this.msg.textContent = e.message || e.code; });
+    this.seek.oninput = () => { const v = this.media(); if (v?.duration) v.currentTime = v.duration * this.seek.value / 1000; };
     root.querySelectorAll('[data-m]').forEach(b => b.onclick = () => this.setMode(+b.dataset.m));
     this.hdBtn.onclick = () => this._hass.callService('homeassistant', 'toggle', { entity_id: this.config.hd_toggle });
     $('#reset').onclick = () => { this.views = defaults(this.wall); this.save(); };
@@ -204,7 +297,13 @@ class FisheyeCard extends HTMLElement {
   }
 
   draw() {
-    const v = this.video, gl = this.gl, L = this.loc;
+    const v = this.media(), gl = this.gl, L = this.loc;
+    if (!v) return;
+    this.pauseBtn.textContent = v.paused ? '▶' : '⏸';
+    if (this.recording) {
+      if (v.videoWidth) this.msg.textContent = this.glError || '';
+      if (v.duration) this.seek.value = 1000 * v.currentTime / v.duration;
+    }
     const W = v.videoWidth, H = v.videoHeight;
     const aspect = [W && H ? W/H : 16/9, 16/9, 3.2, 1.8, 16/9][this.mode];
     const width = Math.min(1920, Math.round(this.canvas.clientWidth * devicePixelRatio)) || 640;
@@ -213,7 +312,7 @@ class FisheyeCard extends HTMLElement {
     if (!this.ready || !W || v.readyState < 2) return;
     // redraw only on a new frame or a view change; fall back to every tick if frame callbacks are silent
     const sig = [this.mode, width, height, JSON.stringify(this.views)].join();
-    if (sig === this.sig && !this.newFrame && performance.now() - (this.lastFrame || 0) < 1000) return;
+    if (!this.recording && sig === this.sig && !this.newFrame && performance.now() - (this.lastFrame || 0) < 1000) return;
     this.sig = sig; this.newFrame = false;
     gl.viewport(0, 0, width, height);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, v);
@@ -340,6 +439,6 @@ class FisheyeCard extends HTMLElement {
     };
   }
 }
-customElements.define('fisheye-card', FisheyeCard);
+if (!customElements.get(TAG)) customElements.define(TAG, FisheyeCard);
 window.customCards = window.customCards || [];
-window.customCards.push({ type: 'fisheye-card', name: 'Fisheye Card', description: 'Dewarping for fisheye cameras' });
+window.customCards.push({ type: TAG, name: TAG, description: 'Dewarping for fisheye cameras' });

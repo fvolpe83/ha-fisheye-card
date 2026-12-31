@@ -7,6 +7,8 @@ Home Assistant dashboard card that dewarps fisheye cameras in the browser (WebGL
 - Optional HD stream switch; framings are saved per browser
 - Audio on/off button (one camera at a time)
 - Automatic reconnection; redraws only on new frames
+- Reolink SD card recordings (📼) with the same dewarped views; requires the Reolink integration
+- Pause button for live view and recordings
 - No external libraries, no server-side transcoding
 
 ## Compatibility
@@ -35,6 +37,14 @@ mount: ceiling   # or wall
 | `center_y` | 0.499 | Circle centre, fraction of frame height |
 | `radius` | 0.478 | Circle radius, fraction of frame height |
 | `fov` | 180 | Lens angle in degrees |
+
+### Recordings
+
+The card looks for a folder under *Media → Reolink* named like the camera entity (`camera.front_door_fluent` → `front door`). If yours differs, set `recordings: <folder name>`. Playback uses the HLS player built into Home Assistant, so a Home Assistant update may affect it. Your browser must support the recording codec.
+
+### Width
+
+In a sections view, set `column_span` on the section and `grid_options: {columns: full}` on the card.
 
 ### Full camera panel example
 
