@@ -5,6 +5,7 @@ Home Assistant dashboard card that dewarps fisheye cameras in the browser (WebGL
 - Views: quad (each pane moves independently), single virtual PTZ, panorama, original
 - Drag to pan/tilt, wheel or pinch to zoom, double-click a pane to enlarge it
 - Optional HD stream switch; framings are saved per browser
+- Fallback for mobile and restricted networks
 - Audio on/off button (one camera at a time)
 - Automatic reconnection; redraws only on new frames
 - Reolink SD card recordings (📼) with the same dewarped views; requires the Reolink integration
@@ -41,6 +42,14 @@ mount: ceiling   # or wall
 ### Recordings
 
 The card looks for a folder under *Media → Reolink* named like the camera entity (`camera.front_door_fluent` → `front door`). If yours differs, set `recordings: <folder name>`. Playback uses the HLS player built into Home Assistant, so a Home Assistant update may affect it. Your browser must support the recording codec.
+
+### Remote and mobile access
+
+The card tries WebRTC first. If no video frame arrives within 8 seconds (mobile data, isolated guest Wi-Fi, strict NAT), it falls back to Home Assistant's built-in camera player, shown by a small `HA` label. This relies on internal frontend components, so a Home Assistant update may affect it.
+
+### Troubleshooting
+
+Add `debug: true` to show a connection log under the card and write it to the Home Assistant log (`fisheye_card`). Remove it for normal use.
 
 ### Width
 

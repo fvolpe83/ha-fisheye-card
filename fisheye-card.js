@@ -1,4 +1,4 @@
-// fisheye-card 0.3.0 - dewarping for ceiling or wall mounted fisheye cameras. No external libraries. MIT license.
+// fisheye-card 0.3.5 - dewarping for ceiling or wall mounted fisheye cameras. No external libraries. MIT license.
 const VS = 'attribute vec2 p;varying vec2 v;void main(){v=vec2(p.x+1.,1.-p.y)*.5;gl_Position=vec4(p,0.,1.);}';
 const FS = `
 precision highp float;
@@ -63,8 +63,8 @@ const defaults = wall => ({
   single: wall ? { pan: 0, tilt: 0, zoom: 1.6 } : { pan: -Math.PI/2, tilt: 0.9, zoom: 1.6 },
 });
 const TEXT = {
-  en: { original: 'Original', error: 'Video unavailable: ', failed: 'connection failed', audio: 'Audio', connecting: 'Connecting…', webgl: 'WebGL not available' },
-  it: { original: 'Originale', error: 'Video non disponibile: ', failed: 'connessione fallita', audio: 'Audio', connecting: 'Connessione…', webgl: 'WebGL non disponibile' },
+  en: { original: 'Original', error: 'Video unavailable: ', failed: 'connection failed', audio: 'Audio', connecting: 'Connecting…', tap: 'Tap ▶ to start the video', webgl: 'WebGL not available' },
+  it: { original: 'Originale', error: 'Video non disponibile: ', failed: 'connessione fallita', audio: 'Audio', connecting: 'Connessione…', tap: 'Tocca ▶ per avviare il video', webgl: 'WebGL non disponibile' },
 };
 
 class FisheyeCard extends HTMLElement {
@@ -136,7 +136,52 @@ class FisheyeCard extends HTMLElement {
     this.audioBtn.classList.toggle('on', on);
   }
 
-  media() { return this.recording ? this.player?.shadowRoot?.querySelector('video') : this.video; }
+  media() { return this.player ? this.videos()[0] || null : (this.recording ? null : this.video); }
+
+  videos() {
+    const found = [];
+    const walk = root => {
+      if (!root) return;
+      found.push(...root.querySelectorAll('video'));
+      root.querySelectorAll('*').forEach(el => walk(el.shadowRoot));
+    };
+    walk(this.player?.shadowRoot);
+    return found.sort((a, b) => !!b.videoWidth - !!a.videoWidth);
+  }
+
+  // Home Assistant's built-in HLS player: used for recordings and when WebRTC cannot reach the server
+  async ensureHls() {
+    if (customElements.get('ha-hls-player')) return;
+    (await window.loadCardHelpers()).createCardElement({ type: 'picture-entity', entity: this.config.entity, camera_view: 'live' });
+    await Promise.race([customElements.whenDefined('ha-hls-player'),
+      new Promise((_, no) => setTimeout(() => no(new Error('ha-hls-player not available')), 10000))]);
+  }
+
+  // the stream element used by the standard camera dialog: it picks WebRTC or HLS by itself
+  async createStream(entity_id) {
+    if (!customElements.get('ha-camera-stream')) {
+      (await window.loadCardHelpers()).createCardElement({ type: 'picture-entity', entity: entity_id, camera_view: 'live' });
+      await Promise.race([customElements.whenDefined('ha-camera-stream'),
+        new Promise((_, no) => setTimeout(() => no(new Error('ha-camera-stream not available')), 10000))]);
+    }
+    return () => this.mount(Object.assign(document.createElement('ha-camera-stream'),
+      { hass: this._hass, stateObj: this._hass.states[entity_id], muted: true, controls: false }));
+  }
+
+  mount(p) {
+    this.removePlayer();
+    this.player = p;
+    this.shadowRoot.querySelector('.view').append(p);
+    this.audioBtn.disabled = false;
+    this.audioBtn.textContent = '🔇';
+    this.audioBtn.classList.remove('on');
+    return p;
+  }
+
+  createPlayer(url) {
+    return this.mount(Object.assign(document.createElement('ha-hls-player'),
+      { hass: this._hass, url, autoPlay: true, muted: true, playsInline: true, controls: false }));
+  }
 
   async browse(id) {
     return (await this._hass.callWS({ type: 'media_source/browse_media', media_content_id: id })).children || [];
@@ -177,21 +222,10 @@ class FisheyeCard extends HTMLElement {
     const item = this.clip.items[this.clip.value];
     this.removePlayer();
     this.msg.textContent = this.t.connecting;
-    if (!customElements.get('ha-hls-player')) {
-      // loading a built-in camera card makes the frontend load its HLS player
-      (await window.loadCardHelpers()).createCardElement({ type: 'picture-entity', entity: this.config.entity, camera_view: 'live' });
-      await Promise.race([customElements.whenDefined('ha-hls-player'),
-        new Promise((_, no) => setTimeout(() => no(new Error('ha-hls-player not available')), 10000))]);
-    }
+    await this.ensureHls();
     const r = await this._hass.callWS({ type: 'media_source/resolve_media', media_content_id: item.media_content_id });
     if (!this.recording) return;
-    this.removePlayer();
-    const p = this.player = document.createElement('ha-hls-player');
-    Object.assign(p, { hass: this._hass, url: r.url, autoPlay: true, muted: true, playsInline: true, controls: false });
-    this.shadowRoot.querySelector('ha-card').append(p);
-    this.audioBtn.disabled = false;
-    this.audioBtn.textContent = '🔇';
-    this.audioBtn.classList.remove('on');
+    const p = this.createPlayer(r.url);
     setTimeout(() => {
       if (this.player === p && !this.media()?.videoWidth) this.msg.textContent = this.t.error + this.t.failed;
     }, 30000);
@@ -214,10 +248,13 @@ class FisheyeCard extends HTMLElement {
     root.innerHTML = `<style>
       ha-card{overflow:hidden;position:relative}
       canvas{display:block;width:100%;background:#000;touch-action:none;cursor:grab}
-      ha-hls-player{position:absolute;width:1px;height:1px;opacity:0;overflow:hidden}
+      ha-hls-player,ha-camera-stream{position:absolute;display:block;top:0;left:0;width:100%;height:100%;overflow:hidden;z-index:0;pointer-events:none}
+      canvas{position:relative;z-index:1}
+      .view{position:relative;overflow:hidden}
+      ha-card:fullscreen .view{flex:1;min-height:0;display:flex;flex-direction:column}
       select{font:inherit;border-radius:8px}
       .bar[hidden]{display:none}
-      video{position:absolute;width:1px;height:1px;opacity:0}
+      video{position:absolute;top:0;left:0;pointer-events:none;width:1px;height:1px;opacity:0}
       button:disabled{opacity:.4;cursor:default}
       ha-card:fullscreen{display:flex;flex-direction:column;justify-content:center;background:var(--card-background-color)}
       ha-card:fullscreen canvas{flex:1;min-height:0;object-fit:contain}
@@ -226,14 +263,14 @@ class FisheyeCard extends HTMLElement {
         background:var(--secondary-background-color);color:var(--primary-text-color)}
       button.on{background:var(--primary-color);color:var(--text-primary-color)}
       .msg{padding:0 8px 6px;color:var(--error-color)}
-    </style><ha-card><canvas></canvas><video muted autoplay playsinline></video>
+    </style><ha-card><div class="view"><canvas></canvas></div><video muted autoplay playsinline></video>
     <div class="bar">
       <button data-m="4">4</button><button data-m="1">1</button><button data-m="2">${this.wall ? '180°' : '360°'}</button>
       <button data-m="3" ${this.wall ? 'hidden' : ''}>2×180°</button><button data-m="0">Originale</button>
       <button id="hd">HD</button><button id="audio" disabled>🔇</button><button id="pause">⏸</button><button id="rec">📼</button><button id="reset">Reset</button><button id="full">⛶</button>
     </div><div class="bar" id="panel" hidden><select id="res"></select><select id="day"></select>
       <select id="clip"></select><input id="seek" type="range" min="0" max="1000" value="0" style="flex:1"><button id="live">Live</button></div>
-    <div class="msg"></div></ha-card>`;
+    <div class="msg"></div><pre id="log" hidden style="font-size:11px;white-space:pre-wrap;margin:8px"></pre></ha-card>`;
     const $ = s => root.querySelector(s);
     this.canvas = $('canvas'); this.video = $('video'); this.msg = $('.msg'); this.hdBtn = $('#hd');
     this.video.muted = true; this.audioBtn = $('#audio');
@@ -298,10 +335,13 @@ class FisheyeCard extends HTMLElement {
 
   draw() {
     const v = this.media(), gl = this.gl, L = this.loc;
+    this.canvas.style.opacity = this.player && !v?.videoWidth ? '0' : '1';
     if (!v) return;
     this.pauseBtn.textContent = v.paused ? '▶' : '⏸';
+    if (this.player && v.videoWidth) {
+      if (this.recording) this.msg.textContent = this.glError || '';
+    }
     if (this.recording) {
-      if (v.videoWidth) this.msg.textContent = this.glError || '';
       if (v.duration) this.seek.value = 1000 * v.currentTime / v.duration;
     }
     const W = v.videoWidth, H = v.videoHeight;
@@ -330,75 +370,196 @@ class FisheyeCard extends HTMLElement {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
+  log(...a) {
+    if (!this.config?.debug) return;
+    const line = a.join(' ');
+    console.log('[fisheye]', this.config.entity, line);
+    this._hass?.callService?.('system_log', 'write', { level: 'warning', logger: 'fisheye_card',
+      message: this.config.entity + ' ' + line.replace(/https?:\S+/g, '[url]') })?.catch(() => {});
+    this.lines = [...(this.lines || []), new Date().toLocaleTimeString() + ' ' + line].slice(-25);
+    const box = this.shadowRoot.querySelector('#log');
+    box.hidden = false;
+    box.textContent = this.lines.join('\n');
+  }
+
   stop() {
-    this.session = (this.session || 0) + 1;
-    clearTimeout(this.timer); this.timer = null;
+    this.session = (this.session || 0) + 1;   // invalidates every callback of the old session
+    (this.cleanups || []).splice(0).forEach(f => f());
     this.unsub?.then(u => u()).catch(() => {});
     this.pc?.close();
     this.unsub = this.pc = this.current = null;
     if (this.video) this.video.srcObject = null;
+    if (!this.recording) this.removePlayer();
     if (this.audioBtn) this.audioBtn.disabled = true;
   }
 
-  retry(entity_id, delay) {
-    clearTimeout(this.timer);
-    this.timer = setTimeout(() => this.start(entity_id), delay);
+  // timer bound to the current session; returns its cancel function
+  later(fn, ms) {
+    const mine = this.session;
+    const id = setTimeout(() => { if (mine === this.session) fn(); }, ms);
+    const cancel = () => clearTimeout(id);
+    (this.cleanups ||= []).push(cancel);
+    return cancel;
   }
 
-  async start(entity_id) {
+  // calls onReady only when a real frame is there; onPlayError when play() is refused
+  monitor(onReady, onPlayError) {
+    const mine = this.session, offs = [];
+    let v = null, done = false, frameId, poll;
+    const off = () => {
+      clearInterval(poll);
+      offs.splice(0).forEach(f => f());
+      if (frameId !== undefined) v?.cancelVideoFrameCallback?.(frameId);
+    };
+    const check = () => {
+      if (done || mine !== this.session || !v || !v.videoWidth || !v.videoHeight || v.readyState < 2) return;
+      done = true;
+      off();
+      this.log('first frame', v.videoWidth + 'x' + v.videoHeight);
+      onReady();
+    };
+    const attach = () => {
+      const found = this.media();
+      if (!found || found === v) return check();
+      v = found;
+      v.playsInline = true;
+      for (const name of ['loadeddata', 'playing', 'stalled', 'error']) {
+        const h = () => {
+          if (name === 'stalled' || name === 'error') this.log('video', name, v.error?.message || '');
+          check();
+        };
+        v.addEventListener(name, h);
+        offs.push(() => v.removeEventListener(name, h));
+      }
+      frameId = v.requestVideoFrameCallback?.(check);
+      this.tryPlay(v, onPlayError);
+      check();
+    };
+    poll = setInterval(attach, 250);
+    (this.cleanups ||= []).push(off);
+    attach();
+  }
+
+  tryPlay(v, onError) {
+    const mine = this.session;
+    v.play()?.catch(e => {
+      if (mine !== this.session) return;
+      if (e.name !== 'AbortError') this.log('play():', e.name, e.message);
+      if (e.name !== 'AbortError') onError?.(e);   // AbortError: the source changed while starting
+    });
+  }
+
+  start(entity_id) {
     this.stop();
     this.current = entity_id;   // requested source: hass updates must not restart it
+    this.msg.textContent = this.glError || this.t.connecting + (this.useHls ? ' (HA)' : '');
+    if (this.useHls) this.startHls(entity_id);
+    else this.startRtc(entity_id);
+  }
+
+  async startHls(entity_id) {
+    const mine = this.session;
+    const fail = why => {
+      if (mine !== this.session) return;
+      this.log('HA player failed:', why);
+      this.stop();
+      this.current = entity_id;
+      this.msg.textContent = this.t.error + why;
+      this.useHls = false;   // next attempt starts from WebRTC
+      this.later(() => this.start(entity_id), [2000, 5000, 10000, 30000][Math.min(this.retries++, 3)]);
+    };
+    this.log('HA player start');
+    const cancel = this.later(() => fail('timeout'), 30000);
+    try {
+      const mountStream = await this.createStream(entity_id);
+      if (mine !== this.session) return;
+      mountStream();
+      const report = () => {
+        const list = this.videos();
+        if (list[0]?.videoWidth) return;
+        this.log('HA player state:', list.length ? list.map(v =>
+          `[ready ${v.readyState} network ${v.networkState} paused ${v.paused} error ${v.error?.code || '-'}]`).join(' ') : 'no <video> yet');
+        this.later(report, 5000);
+      };
+      this.later(report, 3000);
+      this.monitor(
+        () => { cancel(); this.retries = 0; this.msg.textContent = this.glError || 'HA'; },
+        () => { this.msg.textContent = this.t.tap; });
+    } catch (e) { fail(e.message || e.code); }
+  }
+
+  async startRtc(entity_id) {
     const mine = this.session, hass = this._hass;
-    this.msg.textContent = this.glError || this.t.connecting;
-    const backoff = () => [2000, 5000, 10000, 30000][Math.min(this.retries++, 3)];
-    const fail = m => {
+    let ready = false, lost = null;
+    const fallback = why => {
       if (mine !== this.session) return;
-      this.msg.textContent = this.t.error + m;
-      this.retry(entity_id, backoff());
+      this.log('WebRTC failed:', why, '-> HA player');
+      this.useHls = true;
+      this.start(entity_id);
     };
-    this.timer = setTimeout(() => fail(this.t.failed), 15000);
-    const watch = () => {
-      if (mine !== this.session) return;
-      this.newFrame = true; this.lastFrame = performance.now();
-      this.video.requestVideoFrameCallback(watch);
-    };
-    if (this.video.requestVideoFrameCallback) this.video.requestVideoFrameCallback(watch);
+    const cancel = this.later(() => fallback('no video frame within 8s'), 8000);
     try {
       const cfg = await hass.callWS({ type: 'camera/webrtc/get_client_config', entity_id });
       if (mine !== this.session) return;
       const pc = this.pc = new RTCPeerConnection(cfg.configuration);
+      this.log('ICE servers:', cfg.configuration?.iceServers?.length || 0);
       if (cfg.dataChannel) pc.createDataChannel(cfg.dataChannel);
       pc.addTransceiver('audio', { direction: 'recvonly' });
       pc.addTransceiver('video', { direction: 'recvonly' });
-      // one stream and one element: this is what lets the browser keep audio and video in sync
+      // one stream and one element keep audio and video in sync
       const tracks = [];
       pc.ontrack = e => {
+        if (mine !== this.session) return;
         tracks.push(e.track);
         this.video.srcObject = new MediaStream(tracks);
-        this.video.play().catch(() => {});
+        this.tryPlay(this.video, err => fallback('play() ' + err.name));
         if (e.track.kind === 'audio') this.audioBtn.disabled = false;
       };
       pc.onconnectionstatechange = () => {
         if (mine !== this.session) return;
         const st = pc.connectionState;
-        if (st === 'connected') { clearTimeout(this.timer); this.retries = 0; this.msg.textContent = this.glError || ''; }
-        else if (st === 'disconnected') this.retry(entity_id, 5000);
-        else if (st === 'failed') fail(this.t.failed);
+        this.log('connectionState', st);
+        lost?.();
+        lost = null;
+        if (st === 'failed') fallback('connection failed');
+        else if (st === 'disconnected' && ready) lost = this.later(() => this.start(entity_id), 5000);
       };
-      let sid; const pending = [];
-      const send = cand => hass.callWS({ type: 'camera/webrtc/candidate', entity_id, session_id: sid, candidate: cand }).catch(() => {});
-      pc.onicecandidate = e => { if (e.candidate) sid ? send(e.candidate.toJSON()) : pending.push(e.candidate.toJSON()); };
+      pc.oniceconnectionstatechange = () => this.log('iceConnectionState', pc.iceConnectionState);
+      pc.onicegatheringstatechange = () => this.log('iceGatheringState', pc.iceGatheringState);
+      pc.onicecandidateerror = e => this.log('ICE candidate error', e.errorCode, e.errorText);
+      // log only the candidate type, never addresses
+      const kind = c => / typ (\w+)/.exec(c?.candidate || '')?.[1] || '?';
+      const add = c => pc.addIceCandidate(c).catch(e => this.log('addIceCandidate', e.message));
+      const remote = [], local = [];
+      let sid, described = false;
+      const send = c => hass.callWS({ type: 'camera/webrtc/candidate', entity_id, session_id: sid, candidate: c })
+        .catch(e => this.log('send candidate', e.message));
+      pc.onicecandidate = e => {
+        if (!e.candidate || mine !== this.session) return;
+        this.log('local candidate', kind(e.candidate));
+        sid ? send(e.candidate.toJSON()) : local.push(e.candidate.toJSON());
+      };
+      this.monitor(
+        () => { ready = true; cancel(); this.retries = 0; this.msg.textContent = this.glError || ''; },
+        err => fallback('play() ' + err.name));
       await pc.setLocalDescription(await pc.createOffer());
       if (mine !== this.session) return;
-      this.unsub = hass.connection.subscribeMessage(m => {
+      this.unsub = hass.connection.subscribeMessage(async m => {
         if (mine !== this.session) return;
-        if (m.type === 'session') { sid = m.session_id; pending.splice(0).forEach(send); }
-        else if (m.type === 'answer') pc.setRemoteDescription({ type: 'answer', sdp: m.answer }).catch(e => fail(e.message));
-        else if (m.type === 'candidate') pc.addIceCandidate(m.candidate).catch(() => {});
-        else if (m.type === 'error') fail(m.message);
+        if (m.type === 'session') { sid = m.session_id; local.splice(0).forEach(send); }
+        else if (m.type === 'answer') {
+          try {
+            await pc.setRemoteDescription({ type: 'answer', sdp: m.answer });
+            described = true;
+            remote.splice(0).forEach(add);
+          } catch (e) { fallback(e.message); }
+        } else if (m.type === 'candidate') {
+          this.log('remote candidate', kind(m.candidate));
+          described ? add(m.candidate) : remote.push(m.candidate);
+        } else if (m.type === 'error') fallback(m.message);
       }, { type: 'camera/webrtc/offer', entity_id, offer: pc.localDescription.sdp });
       await this.unsub;
-    } catch (e) { fail(e.message || e.code); }
+    } catch (e) { fallback(e.message || e.code); }
   }
 
   gestures() {
