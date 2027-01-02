@@ -5,9 +5,9 @@ Home Assistant dashboard card that dewarps fisheye cameras in the browser (WebGL
 - Views: quad (each pane moves independently), single virtual PTZ, panorama, original
 - Drag to pan/tilt, wheel or pinch to zoom, double-click a pane to enlarge it
 - Optional HD stream switch; framings are saved per browser
-- Fallback for mobile and restricted networks
+- Live badge (LIVE / STALLED / PAUSED / REC); a frozen stream is restarted automatically
 - Audio on/off button (one camera at a time)
-- Automatic reconnection; redraws only on new frames
+- Initial framings from YAML; version shown in the card
 - Reolink SD card recordings (📼) with the same dewarped views; requires the Reolink integration
 - Pause button for live view and recordings
 - No external libraries, no server-side transcoding
@@ -43,9 +43,23 @@ mount: ceiling   # or wall
 
 The card looks for a folder under *Media → Reolink* named like the camera entity (`camera.front_door_fluent` → `front door`). If yours differs, set `recordings: <folder name>`. Playback uses the HLS player built into Home Assistant, so a Home Assistant update may affect it. Your browser must support the recording codec.
 
-### Remote and mobile access
+### Streaming
 
-The card tries WebRTC first. If no video frame arrives within 8 seconds (mobile data, isolated guest Wi-Fi, strict NAT), it falls back to Home Assistant's built-in camera player, shown by a small `HA` label. This relies on internal frontend components, so a Home Assistant update may affect it.
+Live video comes from Home Assistant's own camera stream component, which picks WebRTC or HLS. This is an internal frontend component, so a Home Assistant update may affect it. A picture unchanged for 10 seconds restarts the stream: keep the camera's on-screen clock enabled, otherwise a completely still scene could look frozen. After a camera reboot, recovery takes as long as Home Assistant needs to reopen the stream.
+
+### Initial framings
+
+```yaml
+views:
+  quad:   # pan, tilt, zoom in degrees
+    - [-90, 50, 90]
+    - [0, 50, 90]
+    - [90, 50, 90]
+    - [180, 50, 90]
+  single: [-90, 52, 92]
+```
+
+Framings saved in the browser take precedence; **Reset** returns to the YAML ones.
 
 ### Troubleshooting
 
